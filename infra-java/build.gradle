@@ -1,0 +1,29 @@
+plugins {
+    id 'java'
+    id 'org.springframework.boot'
+    id 'io.spring.dependency-management'
+}
+
+description = '3단계: MySQL · Redis로 서버 여러 대에서도 동작하는 동시성 제어 (Java)'
+
+dependencies {
+    implementation 'org.springframework.boot:spring-boot-starter-data-jpa'
+    implementation 'org.springframework.boot:spring-boot-starter-data-redis'
+    implementation 'org.redisson:redisson:3.52.0'
+    runtimeOnly 'com.mysql:mysql-connector-j'
+
+    testImplementation 'org.springframework.boot:spring-boot-starter-test'
+    testImplementation 'org.testcontainers:junit-jupiter'
+    testImplementation 'org.testcontainers:mysql'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+// 실행용 애플리케이션이 아니라 실험용 모듈이라 실행 jar는 만들지 않는다
+tasks.named('bootJar') {
+    enabled = false
+}
+
+tasks.named('test') {
+    // 실험 결과 표를 콘솔에 보여 준다 (Spring 로그는 application.yml에서 WARN으로 줄임)
+    testLogging.showStandardStreams = true
+}

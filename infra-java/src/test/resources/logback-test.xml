@@ -1,0 +1,15 @@
+<!-- 실험 결과 표가 묻히지 않도록 로그는 WARN 이상만 출력한다 -->
+<configuration>
+    <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder>
+            <pattern>%d{HH:mm:ss.SSS} %-5level [%thread] %logger{36} - %msg%n</pattern>
+        </encoder>
+    </appender>
+
+    <!-- macOS에서 Netty DNS 네이티브 라이브러리가 없다는 경고 (실험과 무관) -->
+    <logger name="io.netty.resolver.dns" level="ERROR"/>
+
+    <root level="WARN">
+        <appender-ref ref="CONSOLE"/>
+    </root>
+</configuration>

@@ -5,3 +5,6 @@ include 'inmemory-java'
 
 // 2단계: 같은 시나리오를 Kotlin으로 + 코루틴 Mutex 비교
 include 'inmemory-kotlin'
+
+// 3단계: MySQL · Redis로 서버 여러 대에서도 동작하는 동시성 제어 (Java)
+include 'infra-java'
