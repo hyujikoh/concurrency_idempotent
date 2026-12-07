@@ -1,0 +1,22 @@
+# DB, Redis 접속 정보는 테스트가 Testcontainers로 띄운 컨테이너 주소를 넣어 준다 (InfraContainers)
+spring:
+  main:
+    banner-mode: off
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: none   # 스키마는 schema.sql로 직접 관리 (제약 조건이 눈에 보이도록)
+  sql:
+    init:
+      mode: always
+  datasource:
+    hikari:
+      maximum-pool-size: 10
+
+experiment:
+  named-lock:
+    pool-size: 20      # 네임드 락 전용 커넥션 풀 크기 (업무용 풀과 분리)
+
+logging:
+  level:
+    root: warn
