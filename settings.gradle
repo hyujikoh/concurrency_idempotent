@@ -1,1 +1,4 @@
 rootProject.name = 'concurrent'
+
+// 1단계: 단일 JVM 안에서의 동시성 제어 (Java)
+include 'inmemory-java'

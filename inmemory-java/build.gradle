@@ -1,0 +1,11 @@
+plugins {
+    id 'java'
+}
+
+description = '1단계: 단일 JVM 안에서의 동시성 제어 (Java)'
+
+dependencies {
+    testImplementation platform('org.junit:junit-bom:5.12.2')
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
