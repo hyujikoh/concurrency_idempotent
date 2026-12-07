@@ -8,3 +8,6 @@ include 'inmemory-kotlin'
 
 // 3단계: MySQL · Redis로 서버 여러 대에서도 동작하는 동시성 제어 (Java)
 include 'infra-java'
+
+// 4단계: 3단계와 같은 실험을 Kotlin으로
+include 'infra-kotlin'
