@@ -2,3 +2,6 @@ rootProject.name = 'concurrent'
 
 // 1단계: 단일 JVM 안에서의 동시성 제어 (Java)
 include 'inmemory-java'
+
+// 2단계: 같은 시나리오를 Kotlin으로 + 코루틴 Mutex 비교
+include 'inmemory-kotlin'
