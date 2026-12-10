@@ -27,12 +27,20 @@ public final class AppInstances implements AutoCloseable {
     }
 
     public static AppInstances start(int count) {
+        return start(count, new String[0]);
+    }
+
+    /**
+     * @param properties 이 실험에서만 바꿀 설정 (예: {@code "spring.datasource.hikari.connection-timeout=500"})
+     */
+    public static AppInstances start(int count, String... properties) {
         List<ConfigurableApplicationContext> contexts = new ArrayList<>();
         for (int i = 0; i < count; i++) {
             contexts.add(new SpringApplicationBuilder(InfraApplication.class)
                     .web(WebApplicationType.NONE)
                     .properties(InfraContainers.connectionProperties())
                     .properties("spring.application.name=server-" + (char) ('a' + i))
+                    .properties(properties)
                     .run());
         }
         return new AppInstances(contexts);
