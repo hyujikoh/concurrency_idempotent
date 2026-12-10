@@ -1,3 +1,8 @@
+plugins {
+    // 빌드에 필요한 JDK(21, 그리고 5단계 비교용 25)가 없으면 Gradle이 자동으로 내려받는다
+    id 'org.gradle.toolchains.foojay-resolver-convention' version '1.0.0'
+}
+
 rootProject.name = 'concurrent'
 
 // 1단계: 단일 JVM 안에서의 동시성 제어 (Java)
@@ -11,3 +16,5 @@ include 'infra-java'
 
 // 4단계: 3단계와 같은 실험을 Kotlin으로
 include 'infra-kotlin'
+
+// 5단계: 가상 스레드 실험은 inmemory-java(고정)와 infra-java(커넥션 풀)에 들어 있다
