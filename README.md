@@ -1,8 +1,9 @@
 # 동시성 제어 실험: 재고 차감과 결제 멱등성
 
-요청이 동시에 몰리면 재고가 초과 판매되거나 같은 결제가 두 번 될 수 있습니다. 이 프로젝트는 그런 문제를 직접 재현하고, Java · Kotlin · MySQL · Redis가 제공하는 여러 방법으로 막아 보는 실험 프로젝트입니다. 실험 결과를 근거로 **어떤 요구사항에 어떤 방법이 맞는지** 정리했습니다.
+요청이 동시에 몰리면 재고가 초과 판매되거나 같은 결제가 두 번 될 수 있습니다. 이 프로젝트는 그런 문제를 직접 재현하고, Java · Kotlin · MySQL · Redis가 제공하는 여러 방법으로 막아 보는 실험 프로젝트입니다. 요청을 처리하는 스레드를 Java 21 가상 스레드로 바꿨을 때 달라지는 점도 실험했습니다. 실험 결과를 근거로 **어떤 요구사항에 어떤 방법이 맞는지** 정리했습니다.
 
-- 실험 61개 (단일 JVM 29개, 서버 2대 + MySQL · Redis 32개), Java와 Kotlin으로 같은 실험을 각각 구현
+- 실험 66개 (단일 JVM 31개, MySQL · Redis 환경 35개). 1 ~ 4단계는 Java와 Kotlin으로 같은 실험을 각각 구현
+- 가상 스레드 고정 실험은 JDK 21과 JDK 25에서 각각 실행해 비교
 - 실패하는 방법도 테스트로 남겨, 왜 실패하는지 재현할 수 있게 했습니다
 
 ## 목차
@@ -24,14 +25,16 @@
 - **서버가 1대라면** Java · Kotlin이 제공하는 도구(`synchronized`, `ReentrantLock`, `AtomicInteger`, `ConcurrentHashMap.computeIfAbsent`, 코루틴 `Mutex`)로 충분히 막을 수 있습니다.
 - **서버가 2대 이상이 되면** 위 도구는 모두 깨집니다. 락과 메모리가 서버마다 따로 있기 때문입니다. 모든 서버가 함께 보는 MySQL이나 Redis에서 원자성을 보장해야 합니다.
 - 실험해 보니 **가장 단순하고 강한 방법은 DB에 맡기는 것**이었습니다. 재고는 조건부 UPDATE, 결제 중복 방지는 DB 유일성 제약으로 충분했습니다. 분산 락은 DB 밖의 작업까지 한 번에 하나만 실행해야 할 때 씁니다.
+- **가상 스레드로 바꿀 때는 두 가지를 확인해야 합니다.** 첫째, JDK 21에서는 `synchronized` 안에서 I/O를 기다리면 가상 스레드가 OS 스레드를 붙잡아(고정), 락과 상관없는 요청까지 약 0.4초 밀렸습니다. JDK 25에서는 1ms였습니다. 둘째, 스레드 수 제한이 사라져 요청 1,000건이 한꺼번에 커넥션 풀로 몰렸고, 58%가 커넥션 대기 시간을 넘겨 실패했습니다. DB 앞에 세마포어를 두니 모두 성공했습니다.
 
-| 요구사항 | 추천 | 근거 (서버 2대 실험) |
+| 요구사항 | 추천 | 근거 (실험 결과) |
 |---|---|---|
 | 재고처럼 숫자 하나를 조건에 맞을 때만 차감 | 조건부 UPDATE | 정확, 고경합 약 0.2초로 DB 방식 중 가장 빠른 편, 코드가 가장 단순 |
 | 결제 · 주문 중복 방지 | DB 유일성 제약 (트래픽이 크면 앞단에 Redis SET NX) | 같은 키 100건 → 결제 1건 |
 | 충돌이 드문 수정 | 낙관적 락 | 저경합에서 재시도가 상품당 약 1회 |
 | 선착순처럼 한 곳에 몰리는 트래픽 | Redis Lua 원자 차감 | 200건 약 4ms (DB 반영은 따로 설계) |
 | DB 밖 작업(외부 API 등)까지 한 번에 하나만 | Redisson 분산 락 | 정확, 락이 풀리면 알림을 받아 반복 요청이 없음 |
+| 요청 처리를 가상 스레드로 | JDK 24 이상 + DB 앞에 세마포어 | 상관없는 요청 405ms(JDK 21) → 1ms(JDK 25), 커넥션 대기 타임아웃 580건 → 0건 |
 
 자세한 내용은 [7. 요구사항별 선택 가이드](#7-요구사항별-선택-가이드)에 있습니다.
 
@@ -54,7 +57,8 @@
 
 1. 서버 1대 안에서는 어떤 방법으로 막을 수 있고, 각각 무엇이 다른가?
 2. 서버가 여러 대가 되면 무엇이 깨지고, MySQL · Redis로는 어떻게 막는가?
-3. 그래서 **요구사항별로 어떤 방법을 고르는 것이 타당한가?** 실험 결과로 근거를 남긴다.
+3. 요청을 처리하는 스레드를 Java 21 가상 스레드로 바꾸면 무엇을 조심해야 하는가?
+4. 그래서 **요구사항별로 어떤 방법을 고르는 것이 타당한가?** 실험 결과로 근거를 남긴다.
 
 ## 3. 용어 정리
 
@@ -68,6 +72,10 @@
 | 멱등성 (idempotency) | 같은 요청을 여러 번 보내도 결과가 한 번 보낸 것과 같은 성질. 결제에서는 "같은 주문 번호(멱등성 키)로 몇 번을 요청해도 결제는 1번" |
 | 멀티 인스턴스 | 같은 애플리케이션을 서버 여러 대에 띄운 것. 이 프로젝트에서는 "서버 2대"라고 부른다 |
 | 경합 (contention) | 여러 요청이 같은 데이터를 동시에 원하는 정도. 고경합은 한 상품에 몰림, 저경합은 여러 상품에 흩어짐 |
+| 가상 스레드 (virtual thread) | Java 21에 정식으로 들어온 가벼운 스레드. 요청마다 하나씩 만들어도 될 만큼 싸다. I/O를 기다리는 동안 OS 스레드를 다른 가상 스레드에 넘겨준다 |
+| 캐리어 스레드 (carrier thread) | 가상 스레드를 실제로 실행하는 OS 스레드. 기본값은 CPU 코어 수만큼 |
+| 고정 (pinning) | 가상 스레드가 기다리는 동안에도 캐리어 스레드를 놓지 못하는 현상. JDK 21 ~ 23에서는 `synchronized` 안에서 기다릴 때 생긴다 |
+| 벌크헤드 (bulkhead) | 한 자원(여기서는 DB)에 동시에 들어가는 요청 수를 제한하고, 넘치는 요청은 앞에서 기다리게 하는 장치. 여기서는 세마포어로 만들었다 |
 
 ## 4. 진행 과정
 
@@ -76,7 +84,8 @@ flowchart LR
     S1["1단계<br/>단일 JVM · Java"] --> S2["2단계<br/>단일 JVM · Kotlin + 코루틴"]
     S2 --> S3["3단계<br/>서버 2대 + MySQL · Redis<br/>Java"]
     S3 --> S4["4단계<br/>서버 2대 + MySQL · Redis<br/>Kotlin"]
-    S4 --> G["요구사항별<br/>선택 가이드"]
+    S4 --> S5["5단계<br/>가상 스레드<br/>JDK 21 · 25"]
+    S5 --> G["요구사항별<br/>선택 가이드"]
 ```
 
 | 단계 | 모듈 | 질문 | 한 일 | 알게 된 것 |
@@ -85,6 +94,9 @@ flowchart LR
 | 2 | `inmemory-kotlin` | Kotlin과 코루틴에서는 무엇이 달라지나? | 1단계를 Kotlin으로 옮기고 코루틴 실험 추가 | `getOrPut`은 원자적이지 않다. 코루틴에서는 스레드 락 대신 `Mutex`를 써야 한다 |
 | 3 | `infra-java` | 서버가 2대가 되면? MySQL · Redis로 어떻게 막나? | 서버 2대 + MySQL · Redis 환경에서 재고 전략 11가지, 멱등성 전략 4가지 실험 | JVM 도구는 서버 2대에서 깨진다. 조건부 UPDATE와 DB 유일성 제약이 가장 단순하고 강하다 |
 | 4 | `infra-kotlin` | Kotlin으로 옮겨도 결과가 같은가? | 3단계를 Kotlin으로 구현 | 결과가 같다. 언어보다 "어디에서 원자성을 보장하느냐"가 결과를 정한다 |
+| 5 | `inmemory-java`, `infra-java` | 요청 처리 스레드를 가상 스레드로 바꾸면? | `synchronized`와 `ReentrantLock`을 JDK 21 · 25에서 비교. DB 요청 1,000건을 플랫폼 스레드 200개와 가상 스레드로 처리 | JDK 21에서는 `synchronized` 안의 I/O가 상관없는 요청까지 멈춘다(JDK 24에서 해결). 가상 스레드는 스레드 수 제한을 없애므로 DB 앞에서 동시 실행 수를 따로 제한해야 한다 |
+
+5단계는 Java로만 실험했습니다. 가상 스레드는 JVM 기능이라 Kotlin에서도 같게 동작하고, 같은 성격의 현상(`synchronized`가 스레드를 붙잡음)은 2단계 코루틴 실험에서 이미 확인했습니다.
 
 ### 1단계에서 검증 방법부터 고친 이야기
 
@@ -97,6 +109,12 @@ flowchart LR
 | 결제 ID를 `System.nanoTime()`으로 만듦 | 서로 다른 결제가 같은 ID를 받아 저장소에서 덮어써짐 (실제 테스트 간헐 실패의 원인) | `AtomicLong` 순번으로 교체 |
 | 큐 + 워커 결제 서비스에서 워커들이 각자 "처리했나?"를 확인 | 같은 키 요청에 중복 결제, 200회 중 177회 | `computeIfAbsent`로 확인과 결제를 묶음 |
 | 결제 건수만 보고 응답은 확인하지 않음 | 모든 호출자가 같은 결과를 받았는지 알 수 없음 | 모든 응답의 `paymentId`가 같은지 확인 |
+
+### 5단계에서 가설이 틀린 이야기
+
+처음에는 플랫폼 스레드 200개로 처리하면 커넥션 대기 타임아웃이 나지 않을 거라고 예상했습니다. 커넥션을 기다리는 요청은 많아야 190개입니다. 쿼리 하나에 10ms, 커넥션이 10개이니, 먼저 온 순서대로 받는다면 약 0.2초 안에 차례가 옵니다. 그런데 0.5초를 넘겨 실패한 요청이 5번 실행 모두 150건 넘게 나왔습니다(153 ~ 187건).
+
+HikariCP 6.3.3의 `ConcurrentBag.borrow`를 확인해 보니, 기다린 순서대로 커넥션을 주는 구조가 아니었습니다. 커넥션을 빌릴 때 (1) 이 스레드가 전에 쓴 커넥션, (2) 전체 목록에서 비어 있는 커넥션을 먼저 찾고, (3) 없을 때만 대기 줄에 섭니다. 그래서 방금 커넥션을 반납하고 다음 요청을 집어 든 스레드가, 줄에 먼저 서 있던 스레드보다 먼저 커넥션을 가져갈 수 있습니다. 이렇게 순서를 빼앗긴 요청이 0.5초를 넘깁니다. 테스트의 기대값을 이 동작에 맞게 고쳤습니다.
 
 ## 5. 실험 방법
 
@@ -141,6 +159,18 @@ flowchart LR
 | 결제 멱등성 | 같은 멱등성 키로 요청 100건 | 결제 1건, 완료 응답은 모두 같은 `paymentId`, 끝난 뒤 다시 요청하면 같은 `paymentId` |
 
 결제 실험에서는 외부 결제 대행사(PG) 승인을 지연(1단계 1ms, 3단계 10ms)으로 흉내 냈습니다. 실제 결제처럼 "확인"과 "저장" 사이에 시간이 걸려야 문제가 드러나기 때문입니다.
+
+### 가상 스레드 실험 (5단계)
+
+| 실험 | 조건 | 무엇을 재나 |
+|---|---|---|
+| 가상 스레드 고정 (`VirtualThreadPinningTest`) | 락을 잡은 채 외부 창고 API(20ms)를 호출하는 예약 요청 20건을 먼저 보내고, 락과 상관없는 요청 100건(1ms I/O)을 바로 뒤에 보낸다. 캐리어 4개 | 상관없는 요청 100건이 끝나기까지 걸린 시간 (0.1초 안이면 "밀리지 않음"), JFR 고정 이벤트 수 |
+| 가상 스레드와 커넥션 풀 (`VirtualThreadServerExperimentTest`) | 서버 1대, 10ms 쿼리(`SELECT SLEEP(0.01)`) 요청 1,000건을 한꺼번에 보낸다. 커넥션 10개, 커넥션 대기 시간 0.5초 | 성공 수, 커넥션 대기 타임아웃 수, 1ms마다 기록한 대기 위치별 최대 대기 수 |
+
+- **캐리어 수:** CPU 코어 수와 상관없이 같은 조건에서 재도록 `jdk.virtualThreadScheduler.parallelism=4`로 고정했습니다.
+- **고정 이벤트:** JDK에 들어 있는 JFR(Java Flight Recorder)로 `jdk.VirtualThreadPinned` 이벤트를 기록해 셉니다. 처음 쓰는 클래스의 초기화처럼 측정과 상관없는 고정을 빼려고, 워밍업을 먼저 돌리고 10ms 이상 고정된 경우만 셉니다.
+- **JDK 25 비교:** 컴파일은 Java 21로 하고, 테스트를 실행하는 JVM만 JDK 25로 바꾼 Gradle 작업(`testOnJdk25`)으로 같은 테스트를 돌립니다.
+- **커넥션 대기 시간:** 기본값 30초를 실험 규모에 맞춰 0.5초로 줄였습니다. 요청 1,000건 × 10ms ÷ 커넥션 10개 = 약 1초 동안 줄을 서므로, 차례가 늦은 요청은 0.5초를 넘깁니다.
 
 ## 6. 실험 결과
 
@@ -200,6 +230,41 @@ Java 20회, Kotlin 15회 반복 실행해 모두 같은 결론이 나왔습니�
 
 "처리 중" 응답은 먼저 들어온 요청이 결제하는 동안 나머지 요청에 "이미 처리 중"이라고 답한 것입니다. HTTP라면 409를 돌려주고, 클라이언트가 잠시 뒤 같은 키로 다시 요청하면 같은 `paymentId`를 받습니다. 실험에서도 모든 요청이 끝난 뒤 다시 요청해 같은 `paymentId`가 오는 것을 확인했습니다.
 
+### 6-4. 가상 스레드 (5단계)
+
+**락 안에서 I/O를 기다릴 때** (`VirtualThreadPinningTest`, 캐리어 4개, JDK마다 5회 측정의 중앙값)
+
+| JDK | 락 | 상관없는 요청 100건이 끝나기까지 | 고정 이벤트 (10ms 이상) | 예약 20건 전체 |
+|---|---|---|---|---|
+| 21 | `synchronized` | ❌ 405ms (398 ~ 412) | 20건 | 476ms |
+| 21 | `ReentrantLock` | ✅ 3ms | 0건 | 476ms |
+| 25 | `synchronized` | ✅ 1ms | 0건 | 481ms |
+| 25 | `ReentrantLock` | ✅ 2ms | 0건 | 473ms |
+
+읽는 법:
+
+- **예약 20건은 어느 경우든 한 줄로 처리돼 약 0.47초가 걸렸습니다**(20건 × 20ms). 락이 하는 일(한 번에 하나만)은 같습니다. 차이는 **락과 상관없는 요청**에서 납니다.
+- **JDK 21의 `synchronized`는 캐리어 4개를 모두 묶었습니다.** 락을 잡고 I/O를 기다리는 가상 스레드도, 락에 들어가려고 기다리는 가상 스레드도 캐리어를 놓지 못했습니다. 그래서 1ms짜리 요청 100건이 약 0.4초 동안 실행되지 못했습니다. 2단계 코루틴 실험(`synchronized` 약 400ms, `Mutex` 약 2ms)과 같은 현상입니다.
+- **JFR 이벤트 수만 보면 고정의 규모를 작게 보게 됩니다.** 이벤트는 락 안에서 기다린 예약 20건에만 남았고, 락에 들어가려고 기다린 경우는 남지 않았습니다. 그래도 그 가상 스레드들이 캐리어를 붙잡았다는 것은 상관없는 요청이 밀린 것으로 알 수 있습니다. 붙잡은 것이 락을 잡은 1개뿐이었다면 남은 캐리어 3개에서 상관없는 요청이 바로 실행됐을 것이기 때문입니다.
+- **JDK 24부터는 JEP 491로 `synchronized`도 기다리는 동안 캐리어를 놓아줍니다.** 같은 테스트가 JDK 25에서는 1ms였습니다.
+- JDK 25에도 남아 있는 고정이 있습니다. 처음 쓰는 클래스(`AbstractQueuedSynchronizer$ExclusiveNode`)를 다른 스레드가 초기화하는 동안 기다리면서 생긴 0ms 수준의 고정을 실제로 관찰했습니다. 측정에서는 워밍업과 10ms 기준으로 걸렀습니다.
+
+**요청 처리 스레드를 가상 스레드로 바꿀 때** (`VirtualThreadServerExperimentTest`, 5회 측정의 중앙값, 괄호는 범위)
+
+| 요청 처리 방식 | 성공 | 커넥션 대기 타임아웃 | 동시에 처리 중인 요청 (최대) | 기다린 곳 (최대 대기 수) | 소요 시간 | 초당 성공 |
+|---|---|---|---|---|---|---|
+| 플랫폼 스레드 200개 (Tomcat 기본 최대 스레드 수) | 827건 | ❌ 173건 (153 ~ 187) | 200 | 스레드 풀 큐 800, 커넥션 풀 192 | 1,006ms | 약 820건 |
+| 가상 스레드 (요청마다 1개) | 420건 | ❌ 580건 (564 ~ 593) | 1,000 | 커넥션 풀 990 | 525ms | 약 800건 |
+| 가상 스레드 + 세마포어(10) | 1,000건 | ✅ 0건 | 1,000 | 세마포어 990, 커넥션 풀 0 | 1,246ms | 약 800건 |
+
+읽는 법:
+
+- **처리량은 셋 다 초당 약 800건으로 같습니다.** 커넥션 10개 × 쿼리 10ms가 상한이기 때문입니다. 가상 스레드가 줄여 주는 것은 스레드 비용이지 DB 처리 시간이 아닙니다.
+- **플랫폼 스레드 200개에서도 타임아웃이 났습니다.** HikariCP가 기다린 순서대로 커넥션을 주지 않기 때문입니다([5단계에서 가설이 틀린 이야기](#5단계에서-가설이-틀린-이야기)).
+- **가상 스레드는 스레드 풀이 해 주던 동시 실행 제한을 없앱니다.** 1,000건이 한꺼번에 커넥션 풀 앞에 섰고, 58%가 0.5초를 넘겨 실패했습니다. 가상 스레드를 켜면 커넥션 대기 타임아웃이 늘어날 수 있는 이유입니다.
+- **세마포어로 커넥션 수만큼만 들여보내면 모두 성공합니다.** 기다리는 곳이 시간 제한이 있는 커넥션 풀에서 시간 제한이 없는 세마포어로 바뀌고, 공정 모드라 먼저 온 순서대로 들어갑니다. 대신 끝없이 기다릴 수 있으므로, 실제 서비스라면 세마포어에도 대기 시간 제한(`tryAcquire(timeout)`)이나 빠른 거절을 정해야 합니다.
+- 이 조합(HikariCP 6.3.3, MySQL Connector/J 9.4.0)은 JDK 21에서도 고정 이벤트(1ms 이상)가 세 경우 모두 0건이었습니다. 라이브러리가 안에서 `synchronized`로 I/O를 기다리면 JDK 21에서 고정이 생길 수 있으니, 가상 스레드를 켜기 전에 JFR로 확인하는 것이 좋습니다.
+
 ## 7. 요구사항별 선택 가이드
 
 ```mermaid
@@ -237,9 +302,17 @@ flowchart TD
 - 직접 만든 스핀 락: 정확하긴 하지만 Redis에 요청이 몰린다. Redisson을 쓴다
 - Kotlin `ConcurrentMap.getOrPut`에 부수 효과(결제 등)가 있는 람다: 값은 한 번만 들어가도 람다는 여러 번 실행된다
 
+**가상 스레드를 도입한다면** (5단계 실험 근거)
+
+| 확인할 것 | 실험에서 본 것 | 대응 |
+|---|---|---|
+| JDK 버전 | JDK 21에서 `synchronized` 안의 I/O가 캐리어를 고정해 상관없는 요청이 405ms 밀림 (JDK 25는 1ms) | JDK 24 이상을 쓴다. JDK 21에 머문다면 락 안에서 I/O를 하는 곳은 `ReentrantLock`으로 바꾸고, 쓰는 라이브러리도 JFR `jdk.VirtualThreadPinned`로 확인한다 |
+| DB처럼 한정된 자원 앞의 동시 실행 수 | 스레드 풀의 제한이 사라져 요청 1,000건이 커넥션 풀로 몰리고 580건이 타임아웃 | 세마포어로 커넥션 수만큼만 들여보낸다 (타임아웃 0건). 세마포어에도 대기 시간 제한을 둔다 |
+| 기대 효과 | 병목이 DB면 처리량은 그대로 (세 방식 모두 초당 약 800건) | 가상 스레드는 스레드 비용을 줄이는 도구다. DB가 병목이면 DB 쪽(쿼리, 커넥션 수)을 먼저 본다 |
+
 ## 8. 테스트별 시퀀스 다이어그램
 
-각 항목을 누르면 다이어그램이 펼쳐집니다. 1 · 2단계 테스트와 3 · 4단계 테스트는 Java와 Kotlin이 같은 흐름이므로 다이어그램을 함께 씁니다.
+각 항목을 누르면 다이어그램이 펼쳐집니다. 1 · 2단계 테스트와 3 · 4단계 테스트는 Java와 Kotlin이 같은 흐름이므로 다이어그램을 함께 씁니다. 8-7과 8-8은 5단계(가상 스레드) 실험입니다.
 
 ### 8-1. 재고 차감, 서버 1대 (`StockTest`)
 
@@ -936,12 +1009,135 @@ sequenceDiagram
 
 </details>
 
+### 8-7. 가상 스레드 고정 (`VirtualThreadPinningTest`)
+
+<details>
+<summary><b>JDK 21, synchronized</b>: 캐리어 4개가 모두 묶여 상관없는 요청이 밀린다</summary>
+
+```mermaid
+sequenceDiagram
+    participant C as 캐리어 4개 (OS 스레드)
+    participant R1 as 예약 1 (가상 스레드)
+    participant R2 as 예약 2 ~ 4
+    participant Q as 대기열: 예약 5 ~ 20, 상관없는 요청 100개
+    participant W as 창고 API
+    C->>R1: 캐리어 1에서 실행
+    R1->>R1: synchronized 진입
+    R1->>W: 실재고 확인 (20ms)
+    Note over C,R1: 응답을 기다리는 동안 캐리어 1을 놓지 못함 (고정, JFR 이벤트 기록)
+    C->>R2: 캐리어 2 ~ 4에서 실행
+    R2->>R2: synchronized 진입 시도 → 대기
+    Note over C,R2: 락을 기다리는 동안에도 캐리어를 붙잡음 (JFR 이벤트는 남지 않음)
+    Note over C,Q: 빈 캐리어가 없어 대기열의 작업이 실행되지 못함
+    W-->>R1: 응답
+    R1->>R1: 예약 수 +1, synchronized 해제, 캐리어 1 반납
+    C->>Q: 캐리어 1에서 대기열 앞쪽의 예약 요청 실행 → 다시 고정
+    Note over C,Q: 남은 예약이 캐리어 수보다 적어져야 상관없는 요청이 실행된다<br/>결과: 상관없는 요청 100건 405ms, 고정 이벤트 20건
+```
+
+</details>
+
+<details>
+<summary><b>ReentrantLock (JDK 21 · 25), JDK 25의 synchronized</b>: 기다리는 동안 캐리어를 놓아준다</summary>
+
+```mermaid
+sequenceDiagram
+    participant C as 캐리어 4개 (OS 스레드)
+    participant R1 as 예약 1 (가상 스레드)
+    participant R2 as 예약 2 ~ 20
+    participant O as 상관없는 요청 100개
+    participant W as 창고 API
+    C->>R1: 실행
+    R1->>R1: 락 획득
+    R1->>W: 실재고 확인 (20ms)
+    Note over C,R1: 가상 스레드가 캐리어에서 내려옴 (unmount)
+    C->>R2: 실행
+    R2->>R2: 락 시도 → park, 캐리어에서 내려옴
+    C->>O: 비어 있는 캐리어에서 바로 실행
+    O-->>C: 1ms 뒤 모두 끝남
+    W-->>R1: 응답 → 비어 있는 아무 캐리어에서 이어서 실행
+    R1->>R1: 예약 수 +1, 락 해제 → 다음 대기자를 깨움
+    Note over C,W: 예약 20건은 여전히 한 줄로 처리 (약 0.47초)<br/>결과: 상관없는 요청 100건 1 ~ 3ms, 고정 이벤트 0건
+```
+
+</details>
+
+### 8-8. 가상 스레드와 커넥션 풀 (`VirtualThreadServerExperimentTest`)
+
+<details>
+<summary><b>플랫폼 스레드 200개</b>: 동시 실행은 200개로 묶이지만 커넥션 순서를 빼앗긴 요청이 실패한다</summary>
+
+```mermaid
+sequenceDiagram
+    participant Q as 스레드 풀 큐
+    participant T as 플랫폼 스레드 200개
+    participant P as 커넥션 풀 (10개, 대기 0.5초)
+    participant DB as MySQL
+    Note over Q,T: 요청 1,000건 중 200건은 스레드가 잡고, 800건은 큐에서 대기 (시간 제한 없음)
+    T->>P: 200건이 커넥션 요청
+    P-->>T: 10건은 바로 받음
+    Note over T,P: 약 190건은 커넥션 대기 줄에 섬
+    T->>DB: SELECT SLEEP(0.01)
+    DB-->>T: 10ms 뒤 응답
+    T->>P: 커넥션 반납
+    T->>Q: 다음 요청을 꺼냄
+    T->>P: 바로 다시 커넥션 요청
+    Note over T,P: HikariCP는 빈 커넥션을 먼저 찾고, 없을 때만 줄에 세운다<br/>방금 반납한 스레드가 줄에 서 있던 스레드보다 먼저 가져갈 수 있다
+    P-->>T: 순서를 빼앗겨 0.5초를 넘긴 요청은 실패
+    Note over Q,DB: 결과: 성공 827건, 타임아웃 173건, 1,006ms
+```
+
+</details>
+
+<details>
+<summary><b>가상 스레드</b>: 1,000건이 한꺼번에 커넥션 풀 앞에 선다</summary>
+
+```mermaid
+sequenceDiagram
+    participant V as 가상 스레드 1,000개
+    participant P as 커넥션 풀 (10개, 대기 0.5초)
+    participant DB as MySQL
+    V->>P: 1,000건이 한꺼번에 커넥션 요청
+    P-->>V: 10건만 받음
+    Note over V,P: 990건이 커넥션 대기 줄에 섬 (기다리는 가상 스레드는 캐리어를 놓아줌)
+    loop 10ms마다 약 10건씩
+        V->>DB: SELECT SLEEP(0.01)
+        DB-->>V: 응답, 커넥션 반납
+    end
+    P-->>V: 0.5초 안에 차례가 오지 않은 요청은 실패
+    Note over V,DB: 0.5초 동안 처리할 수 있는 양은 약 500건<br/>결과: 성공 420건, 타임아웃 580건, 525ms
+```
+
+</details>
+
+<details>
+<summary><b>가상 스레드 + 세마포어</b>: 커넥션 수만큼만 들여보내 모두 성공한다</summary>
+
+```mermaid
+sequenceDiagram
+    participant V as 가상 스레드 1,000개
+    participant S as 세마포어 (허가 10개, 공정 모드)
+    participant P as 커넥션 풀 (10개)
+    participant DB as MySQL
+    V->>S: acquire()
+    S-->>V: 10건만 통과
+    Note over V,S: 990건은 세마포어 앞에서 대기 (시간 제한 없음, 먼저 온 순서대로)
+    V->>P: 통과한 10건만 커넥션 요청 → 바로 받음
+    V->>DB: SELECT SLEEP(0.01)
+    DB-->>V: 응답
+    V->>P: 커넥션 반납
+    V->>S: release() → 다음 요청 통과
+    Note over V,DB: 커넥션 풀 앞 대기 0<br/>결과: 1,000건 모두 성공, 1,246ms
+```
+
+</details>
+
 ## 9. 실행 방법
 
 **필요한 것**
 
-- JDK 21 (Gradle toolchain이 설치된 JDK 21을 찾아 씁니다)
-- Docker (3 · 4단계에서 MySQL 8.0, Redis 7.0 컨테이너를 띄웁니다. 이미지가 없으면 처음 실행할 때 받습니다)
+- JDK 21. 5단계 비교 실험은 JDK 25도 씁니다. 설치되어 있지 않으면 Gradle이 자동으로 내려받습니다(foojay toolchain resolver)
+- Docker (3 · 4 · 5단계에서 MySQL 8.0, Redis 7.0 컨테이너를 띄웁니다. 이미지가 없으면 처음 실행할 때 받습니다)
 
 ```bash
 # 전체 실험 (약 1분)
@@ -953,49 +1149,62 @@ sequenceDiagram
 ./gradlew :infra-java:test        # 3단계: 서버 2대 + MySQL · Redis, Java (Docker 필요)
 ./gradlew :infra-kotlin:test      # 4단계: 서버 2대 + MySQL · Redis, Kotlin (Docker 필요)
 
+# 5단계: 가상 스레드
+./gradlew :inmemory-java:test --tests "hyujik.concurrent.VirtualThreadPinningTest"   # 고정 실험 (JDK 21)
+./gradlew :inmemory-java:testOnJdk25                                                # 같은 고정 실험을 JDK 25에서
+./gradlew :infra-java:test --tests "hyujik.concurrent.infra.VirtualThreadServerExperimentTest"   # 커넥션 풀 실험 (Docker 필요)
+
+# 전체 실험 + JDK 25 비교까지
+./gradlew check
+
 # 테스트 하나만
 ./gradlew :inmemory-java:test --tests "hyujik.concurrent.StockTest"
 ```
 
-3 · 4단계 실험이 끝나면 결과 표가 콘솔에 출력되고, `infra-*/build/reports/experiments/*.md` 파일로도 저장됩니다.
+MySQL · Redis 실험(3 · 4 · 5단계)이 끝나면 결과 표가 콘솔에 출력되고, `infra-*/build/reports/experiments/*.md` 파일로도 저장됩니다. 단일 JVM 실험의 측정값은 테스트 리포트(`inmemory-*/build/reports/tests/*/index.html`)의 표준 출력에 남습니다.
 
 ## 10. 프로젝트 구조
 
 ```
 .
-├── inmemory-java/        1단계: 단일 JVM (Java)
+├── inmemory-java/        1단계: 단일 JVM (Java) + 5단계: 가상 스레드 고정
 │   └── src
 │       ├── main/java/hyujik/concurrent
 │       │   ├── product/      재고: 제어 없음, synchronized, ReentrantLock, AtomicInteger
 │       │   ├── coupon/       선착순 쿠폰: AtomicInteger CAS
 │       │   ├── payment/      결제, 저장소, PG 지연 흉내
-│       │   └── service/      결제 멱등성: 보호 없음, synchronized, ReentrantLock,
-│       │                     computeIfAbsent, compute, BlockingQueue + 워커
+│       │   ├── service/      결제 멱등성: 보호 없음, synchronized, ReentrantLock,
+│       │   │                 computeIfAbsent, compute, BlockingQueue + 워커
+│       │   └── virtualthread/ 재고 예약: 락 안에서 외부 API 호출 (synchronized, ReentrantLock)
 │       └── test/java/hyujik/concurrent
 │           ├── ConcurrencyTestHelper.java   동시 요청 헬퍼
 │           ├── StockTest.java · CouponTest.java · PaymentIdempotencyTest.java
+│           └── VirtualThreadPinningTest.java   가상 스레드 고정 (JDK 21 · 25)
 ├── inmemory-kotlin/      2단계: 1단계와 같은 구성 + MutexProduct, GetOrPutPaymentService, CoroutineLockTest
-├── infra-java/           3단계: 서버 2대 + MySQL · Redis (Java)
+├── infra-java/           3단계: 서버 2대 + MySQL · Redis (Java) + 5단계: 가상 스레드와 커넥션 풀
 │   └── src
 │       ├── main/java/hyujik/concurrent/infra
 │       │   ├── stock/        재고 전략: 락 없음, synchronized, @Transactional + synchronized,
 │       │   │                 비관적 락, 낙관적 락, 조건부 UPDATE, 네임드 락, 스핀 락, Redisson, Lua
 │       │   ├── payment/      멱등성 전략: JVM 캐시, 조회 후 저장, DB 유일성 제약, Redis SET NX
 │       │   ├── lock/         MySQL 네임드 락(전용 커넥션 풀), Redis 스핀 락
+│       │   ├── virtualthread/ 10ms 쿼리, 세마포어로 DB 동시 실행 수 제한
 │       │   └── config/       Redisson 클라이언트
 │       ├── main/resources/schema.sql      테이블과 제약 조건
 │       └── test/java/hyujik/concurrent/infra
 │           ├── StockLockExperimentTest.java · PaymentIdempotencyExperimentTest.java
+│           ├── VirtualThreadServerExperimentTest.java
 │           └── support/      컨테이너, 서버 2대 띄우기, 동시 요청, 결과 표
 └── infra-kotlin/         4단계: 3단계와 같은 실험 (Kotlin)
 ```
 
 | 구분 | 버전 |
 |---|---|
-| Java | 21 |
+| Java | 21 (5단계 비교용 25) |
 | Kotlin | 2.2.21, kotlinx-coroutines 1.10.2 |
 | Spring Boot | 3.5.7 (Spring Data JPA, Spring Data Redis) |
 | Redisson | 3.52.0 |
+| 커넥션 풀 · DB 드라이버 | HikariCP 6.3.3, MySQL Connector/J 9.4.0 |
 | 테스트 | JUnit 5, AssertJ, Testcontainers 1.21 |
 | 인프라 (컨테이너) | MySQL 8.0, Redis 7.0 |
 | 빌드 | Gradle 8.14.3 (wrapper 포함) |
@@ -1008,10 +1217,14 @@ sequenceDiagram
 - 서버 2대는 한 JVM 안의 Spring 컨텍스트 2개로 흉내 냈습니다. 락, 캐시, 커넥션 풀, Redis 클라이언트는 따로지만, 서버 사이의 네트워크 지연, 프로세스 장애, GC 멈춤은 없습니다.
 - MySQL과 Redis는 각각 1대입니다. Redis 장애 조치 중 락이 사라지는 문제, 여러 Redis 노드에 락을 거는 Redlock, 락이 만료된 뒤에도 작업이 계속되는 문제(펜싱 토큰)는 다루지 않았습니다.
 - MySQL 기본 격리 수준(REPEATABLE READ)에서 실험했습니다.
+- 5단계 서버 실험은 실제 Tomcat이 아니라 실행기(플랫폼 스레드 200개, 요청마다 가상 스레드)로 요청 처리 방식을 흉내 냈습니다.
+- 가상 스레드 고정 실험은 캐리어를 4개로 고정했습니다. 캐리어가 많으면 밀리는 시간은 줄지만(10개일 때 약 250ms) 현상은 같습니다.
 
 **다음에 해 볼 것**
 
 - [ ] 실제 프로세스 2개를 띄우고 부하 도구(k6 등)로 처리량 · 응답 시간 측정
 - [ ] 락을 잡은 서버가 죽는 상황, Redis 재시작 같은 장애 주입
 - [ ] 메시지 큐(Kafka 파티션 키)로 같은 상품 요청을 한 줄로 세우는 방식과 비교
-- [ ] 가상 스레드(Java 21)에서 `synchronized`와 `ReentrantLock` 비교
+- [x] 가상 스레드(Java 21 · 25)에서 `synchronized`와 `ReentrantLock` 비교 → 5단계
+- [ ] 교착 상태: 락 순서가 엇갈린 주문, 스레드 풀 기아, 커넥션 풀 고갈
+- [ ] Lincheck · jcstress로 스레드 실행 순서를 체계적으로 바꿔 가며 검증
